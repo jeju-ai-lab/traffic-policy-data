@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>교통정책 법령 데이터</title>
+<style>body{font-family:system-ui,"Malgun Gothic",sans-serif;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.6;color:#222}
+table{border-collapse:collapse;width:100%;margin:12px 0}td,th{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left}td:last-child{text-align:right}
+code{background:#f3f3f3;padding:1px 5px;border-radius:4px}.muted{color:#666;font-size:14px}</style></head>
+<body><h1>교통정책 법령 데이터</h1>
+<p class="muted">법제처 국가법령정보 공동활용 Open API에서 주 1회 자동 수집한 공개 자료입니다.</p>
+<div id="s">불러오는 중…</div>
+<p>데이터 파일: <a href="data/auto.json"><code>data/auto.json</code></a></p>
+<script>
+fetch('data/meta.json',{cache:'no-store'}).then(function(r){return r.json()}).then(function(m){
+  var c=m.counts||{},rows=[['수집 기준일',m.checkedAt],['법령 조문',c.laws+' / '+c.lawsTotal],['자치법규',c.ordin],['판례·법령해석례',c.cases],['행정규칙',c.guides],['최근 90일 개정 조문',(m.changed||[]).length],['찾지 못한 조문',(m.missing||[]).length]];
+  var t=document.createElement('table');rows.forEach(function(r){var tr=t.insertRow();tr.insertCell().textContent=r[0];tr.insertCell().textContent=r[1]});
+  var s=document.getElementById('s');s.textContent='';s.appendChild(t);
+}).catch(function(){document.getElementById('s').textContent='아직 수집된 데이터가 없습니다.'});
+</script></body></html>
