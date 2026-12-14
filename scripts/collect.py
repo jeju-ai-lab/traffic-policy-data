@@ -15,10 +15,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG = os.path.join(ROOT, "config", "targets.json")
@@ -28,7 +30,8 @@ META = os.path.join(OUT_DIR, "meta.json")
 STATE = os.path.join(ROOT, "state", "law_hash.json")
 
 BASE = "https://www.law.go.kr/DRF/"
-PAUSE = 0.25          # 호출 사이 쉬는 시간(초)
+PAUSE = 0.1           # 호출 사이 쉬는 시간(초)
+WORKERS = 2           # 동시에 보내는 호출 수(법제처 서버에 부담을 주지 않도록 작게 유지)
 ORD_MAX_PAGES = 10    # 자치법규 검색어 하나당 최대 1,000건
 CASE_MAX = 8          # 판례: 검색어 하나당 건수
 EXPC_MAX = 5          # 해석례: 검색어 하나당 건수
@@ -37,10 +40,23 @@ GUIDE_MAX = 40        # 행정규칙: 검색어 하나당 건수
 calls = 0
 errors = []
 shapes_shown = set()
+lock = threading.Lock()
+T0 = time.time()
 
 
 def log(msg):
     print(msg, flush=True)
+
+
+def stamp():
+    return "(%d초 경과)" % (time.time() - T0)
+
+
+def pmap(fn, items):
+    """여러 건을 동시에 호출하되 결과 순서는 입력 순서대로 돌려준다."""
+    items = list(items)
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        return dict(zip(items, ex.map(fn, items)))
 
 
 # ---------------------------------------------------------------- 호출
@@ -55,7 +71,8 @@ def call(endpoint, params, label):
     last = ""
     for attempt in range(3):
         try:
-            calls += 1
+            with lock:
+                calls += 1
             req = urllib.request.Request(url, headers={"User-Agent": "traffic-policy-data collector"})
             with urllib.request.urlopen(req, timeout=40) as r:
                 raw = r.read()
@@ -71,7 +88,8 @@ def call(endpoint, params, label):
         except Exception as e:  # 연결 실패, 시간 초과, JSON 오류 등
             last = type(e).__name__
         time.sleep(1.5 * (attempt + 1))
-    errors.append("%s: %s" % (label, last))
+    with lock:
+        errors.append("%s: %s" % (label, last))
     return None
 
 
@@ -239,44 +257,48 @@ def find_child(d, name):
     return None
 
 
+def fetch_law(law):
+    """법령 하나의 조문 전체를 {조문번호: 본문} 으로 돌려준다. 못 찾으면 None."""
+    res = call("lawSearch.do", {"target": "law", "query": law, "display": 100}, "법령 검색 " + law)
+    total, items = items_of(res, "법령일련번호", "법령 목록") if res else (0, [])
+    hit = None
+    for it in items:
+        if squash(get(it, "법령명한글", "법령명_한글", "법령명")) == squash(law):
+            hit = it
+            break
+    mst = get(hit, "법령일련번호") if hit else ""
+    if not mst:
+        names = [get(it, "법령명한글", "법령명_한글", "법령명") for it in items[:6]]
+        log("  법령 못 찾음: %s (검색 결과 %d건, 후보: %s)" % (law, total, " / ".join(names) or "없음"))
+        return None
+    body = call("lawService.do", {"target": "law", "MST": mst}, "법령 본문 " + law)
+    units = as_list(find_key(body, "조문단위")) if body else []
+    arts = {}
+    for u in units:
+        if not isinstance(u, dict):
+            continue
+        if get(u, "조문여부") and get(u, "조문여부") != "조문":
+            continue  # 편·장·절 제목은 건너뜀
+        no = article_no(u)
+        if no and no not in arts:
+            arts[no] = article_text(u)
+    return arts
+
+
 def collect_laws(keys):
     """'법령명|제N조' 목록 → (조문 본문 사전, 찾지 못한 목록)"""
     by_law = {}
     for k in keys:
         law, _, no = k.partition("|")
         by_law.setdefault(law, []).append(no)
+    got = pmap(fetch_law, sorted(by_law))
     texts, missing = {}, []
     for law, nos in sorted(by_law.items()):
-        res = call("lawSearch.do", {"target": "law", "query": law, "display": 50}, "법령 검색 " + law)
-        total, items = items_of(res, "법령일련번호", "법령 목록") if res else (0, [])
-        hit = None
-        for it in items:
-            if squash(get(it, "법령명한글", "법령명_한글", "법령명")) == squash(law):
-                hit = it
-                break
-        mst = get(hit, "법령일련번호") if hit else ""
-        if not mst:
-            for no in nos:
-                missing.append({"law": law, "no": no, "msg": "법령을 찾지 못함"})
-            log("  법령 못 찾음: %s" % law)
-            continue
-        body = call("lawService.do", {"target": "law", "MST": mst}, "법령 본문 " + law)
-        units = as_list(find_key(body, "조문단위")) if body else []
-        if "법령 본문" not in shapes_shown:
-            shapes_shown.add("법령 본문")
-            first = next((u for u in units if isinstance(u, dict)), {})
-            log("  [형식] 법령 본문: 조문단위 %d개, 필드 %s" % (len(units), list(first)[:12]))
-        arts = {}
-        for u in units:
-            if not isinstance(u, dict):
-                continue
-            if get(u, "조문여부") and get(u, "조문여부") != "조문":
-                continue  # 편·장·절 제목은 건너뜀
-            no = article_no(u)
-            if no and no not in arts:
-                arts[no] = article_text(u)
+        arts = got.get(law)
         for no in nos:
-            if arts.get(no):
+            if arts is None:
+                missing.append({"law": law, "no": no, "msg": "법령을 찾지 못함"})
+            elif arts.get(no):
                 texts[law + "|" + no] = arts[no]
             else:
                 missing.append({"law": law, "no": no, "msg": "조문을 찾지 못함(삭제·이동 가능)"})
@@ -309,8 +331,24 @@ def diff_laws(texts, today):
 
 
 # ---------------------------------------------------------------- 2. 자치법규
-def collect_ordin(issue, kw, seen):
-    out = []
+STOP = {"조례", "및", "등", "에", "관한"}
+
+
+def title_hit(title, area, kw):
+    """자치법규명에 검색어의 낱말이 모두 들어 있는지 본다.
+
+    법제처 검색은 비슷한 낱말까지 넓게 돌려주므로 한 번 걸러 낸다. 지자체 이름은 빼고 본다
+    ('평택시'의 '택시'가 검색어 '택시'에 걸리는 것을 막기 위함).
+    """
+    t = squash(title)
+    for part in str(area or "").split():
+        t = t.replace(squash(part), "", 1)
+    words = [re.sub(r"의$", "", w) for w in kw.split() if w not in STOP]
+    return all(squash(w) in t for w in words if w)
+
+
+def fetch_ordin(kw):
+    out, seen = [], set()
     for page in range(1, ORD_MAX_PAGES + 1):
         res = call("lawSearch.do", {"target": "ordin", "query": kw, "display": 100, "page": page, "sort": "ddes"},
                    "자치법규 '%s'" % kw)
@@ -320,24 +358,24 @@ def collect_ordin(issue, kw, seen):
         for it in items:
             seq = get(it, "자치법규일련번호")
             title = get(it, "자치법규명")
-            if not seq or not title:
+            if not seq or not title or seq in seen:
                 continue
-            url = "https://www.law.go.kr/LSW/ordinInfoP.do?ordinSeq=%s&chrClsCd=010202" % seq
-            if url in seen:
-                continue
-            seen.add(url)
+            seen.add(seq)
             area = get(it, "지자체기관명")
+            if not title_hit(title, area, kw):
+                continue
             knd = get(it, "자치법규종류") or "조례"
             date = ymd(get(it, "공포일자"))
             no = get(it, "공포번호")
             no = ("제%s호" % no) if no and not no.startswith("제") else no
             out.append({
-                "issue": issue, "area": area,
+                "area": area,
                 "kind": "조례" if knd == "조례" else "규칙·고시",
                 "item": "관련 자치법규(자동 검색)", "title": title, "article": "",
                 "level": "광역" if area and " " not in area.strip() else "기초",
                 "text": "검색어 '%s' · %s · 공포 %s %s" % (kw, knd, kdate(date), no),
-                "url": url, "date": date, "source": "자동검색",
+                "url": "https://www.law.go.kr/LSW/ordinInfoP.do?ordinSeq=%s&chrClsCd=010202" % seq,
+                "date": date, "source": "자동검색",
             })
         if not items or page * 100 >= total:
             break
@@ -345,7 +383,7 @@ def collect_ordin(issue, kw, seen):
 
 
 # ---------------------------------------------------------------- 3. 판례·해석례
-def collect_prec(issue, kw, seen):
+def fetch_prec(kw):
     res = call("lawSearch.do", {"target": "prec", "query": kw, "search": 2, "display": CASE_MAX}, "판례 '%s'" % kw)
     total, items = items_of(res, "판례일련번호", "판례 목록") if res else (0, [])
     out = []
@@ -353,19 +391,16 @@ def collect_prec(issue, kw, seen):
         seq = get(it, "판례일련번호")
         if not seq:
             continue
-        url = "https://www.law.go.kr/LSW/precInfoP.do?precSeq=%s" % seq
-        if url in seen:
-            continue
-        seen.add(url)
         date = ymd(get(it, "선고일자"))
-        out.append({"issue": issue, "area": "", "kind": "판례", "item": "", "title": get(it, "사건명"),
+        out.append({"area": "", "kind": "판례", "item": "", "title": get(it, "사건명"),
                     "article": get(it, "사건번호"),
                     "text": "자동 검색 '%s' · %s · %s" % (kw, get(it, "법원명"), date),
-                    "url": url, "date": date, "source": "자동검색", "kw": kw})
+                    "url": "https://www.law.go.kr/LSW/precInfoP.do?precSeq=%s" % seq,
+                    "date": date, "source": "자동검색", "kw": kw})
     return out
 
 
-def collect_expc(issue, kw, seen):
+def fetch_expc(kw):
     res = call("lawSearch.do", {"target": "expc", "query": kw, "display": EXPC_MAX, "sort": "ddes"}, "해석례 '%s'" % kw)
     total, items = items_of(res, "법령해석례일련번호", "해석례 목록") if res else (0, [])
     out = []
@@ -373,23 +408,21 @@ def collect_expc(issue, kw, seen):
         seq = get(it, "법령해석례일련번호")
         if not seq:
             continue
-        url = "https://www.law.go.kr/LSW/expcInfoP.do?expcSeq=%s" % seq
-        if url in seen:
-            continue
-        seen.add(url)
         date = ymd(get(it, "회신일자"))
         org = get(it, "회신기관명")
-        out.append({"issue": issue, "area": "", "kind": "해석례", "item": "", "title": get(it, "안건명"),
+        out.append({"area": "", "kind": "해석례", "item": "", "title": get(it, "안건명"),
                     "article": ("%s %s" % (org, get(it, "안건번호"))).strip(),
                     "text": "자동 검색 '%s' · %s · %s" % (kw, org, date),
-                    "url": url, "date": date, "source": "자동검색", "kw": kw})
+                    "url": "https://www.law.go.kr/LSW/expcInfoP.do?expcSeq=%s" % seq,
+                    "date": date, "source": "자동검색", "kw": kw})
     return out
 
 
 # ---------------------------------------------------------------- 4. 행정규칙
-def collect_guides(kw, cache):
-    if kw in cache:
-        return cache[kw]
+BARE_KINDS = {"훈령", "예규", "고시", "공고", "지침", "기타", "규정", "규칙"}  # 기관명이 안 붙은 종류
+
+
+def fetch_guides(kw):
     res = call("lawSearch.do", {"target": "admrul", "query": kw, "display": GUIDE_MAX, "sort": "ddes"}, "행정규칙 '%s'" % kw)
     total, items = items_of(res, "행정규칙일련번호", "행정규칙 목록") if res else (0, [])
     out = []
@@ -403,7 +436,7 @@ def collect_guides(kw, cache):
         no = get(it, "발령번호")
         out.append({
             "name": name,
-            "kind": knd if (not org or knd.startswith(org)) else org + knd,
+            "kind": org + knd if (org and knd in BARE_KINDS) else knd,
             "no": ("제%s호" % no) if no and not no.startswith("제") else no,
             "date": ymd(get(it, "발령일자")),
             "efYd": kdate(ymd(get(it, "시행일자"))),
@@ -411,7 +444,32 @@ def collect_guides(kw, cache):
             "url": "https://www.law.go.kr/LSW/admRulInfoP.do?admRulSeq=%s" % seq,
             "type": "행정규칙", "kw": kw,
         })
-    cache[kw] = out
+    return out
+
+
+def uniq(seq):
+    seen, out = set(), []
+    for x in seq:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def assemble(issues, field, fetched):
+    """검색어별 결과를 이슈별 기록으로 묶는다(이슈 안에서 같은 주소는 한 번만)."""
+    out = []
+    for iid, c in issues.items():
+        seen = set()
+        for kw in c.get(field, []):
+            for sources in fetched:
+                for row in sources.get(kw, []):
+                    if row["url"] in seen:
+                        continue
+                    seen.add(row["url"])
+                    r = {"issue": iid}
+                    r.update(row)
+                    out.append(r)
     return out
 
 
@@ -422,46 +480,42 @@ def main():
         return 1
     with open(CONFIG, encoding="utf-8") as f:
         cfg = json.load(f)
-    today = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).date().isoformat()  # 한국 날짜
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date().isoformat()  # 한국 날짜
     issues = cfg.get("issues", {})
     law_keys = cfg.get("laws", [])
 
     log("1/4 법령 조문 %d개 대조" % len(law_keys))
     texts, missing = collect_laws(law_keys)
     changed, state, n_fresh = diff_laws(texts, today)
-    log("  확인 %d/%d, 이번에 바뀐 조문 %d개" % (len(texts), len(law_keys), n_fresh))
+    log("  확인 %d/%d, 이번에 바뀐 조문 %d개 %s" % (len(texts), len(law_keys), n_fresh, stamp()))
 
-    log("2/4 자치법규 검색")
-    records = []
-    for iid, c in issues.items():
-        seen = set()
-        for kw in c.get("ordKw", []):
-            records += collect_ordin(iid, kw, seen)
+    ord_kws = uniq(kw for c in issues.values() for kw in c.get("ordKw", []))
+    log("2/4 자치법규 검색 (검색어 %d개)" % len(ord_kws))
+    records = assemble(issues, "ordKw", [pmap(fetch_ordin, ord_kws)])
     n_ord = len(records)
-    log("  %d건" % n_ord)
+    log("  %d건 %s" % (n_ord, stamp()))
 
-    log("3/4 판례·법령해석례 검색")
-    for iid, c in issues.items():
-        seen = set()
-        for kw in c.get("caseKw", []):
-            records += collect_prec(iid, kw, seen)
-            records += collect_expc(iid, kw, seen)
+    case_kws = uniq(kw for c in issues.values() for kw in c.get("caseKw", []))
+    log("3/4 판례·법령해석례 검색 (검색어 %d개)" % len(case_kws))
+    records += assemble(issues, "caseKw", [pmap(fetch_prec, case_kws), pmap(fetch_expc, case_kws)])
     n_case = len(records) - n_ord
-    log("  %d건" % n_case)
+    log("  %d건 %s" % (n_case, stamp()))
 
-    log("4/4 행정규칙 검색")
-    guides, cache = {}, {}
+    guide_kws = uniq(kw for c in issues.values() for kw in c.get("guideKw", []))
+    log("4/4 행정규칙 검색 (검색어 %d개)" % len(guide_kws))
+    got = pmap(fetch_guides, guide_kws)
+    guides = {}
     for iid, c in issues.items():
         rows, seen = [], set()
         for kw in c.get("guideKw", []):
-            for g in collect_guides(kw, cache):
+            for g in got.get(kw, []):
                 if g["url"] not in seen:
                     seen.add(g["url"])
                     rows.append(g)
         if rows:
             guides[iid] = rows
     n_guide = sum(len(v) for v in guides.values())
-    log("  %d건" % n_guide)
+    log("  %d건 %s" % (n_guide, stamp()))
 
     log("호출 %d회, 실패 %d회" % (calls, len(errors)))
     for e in errors[:20]:
