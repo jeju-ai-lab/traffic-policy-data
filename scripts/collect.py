@@ -257,8 +257,18 @@ def find_child(d, name):
     return None
 
 
-def fetch_law(law):
-    """법령 하나의 조문 전체를 {조문번호: 본문} 으로 돌려준다. 못 찾으면 None."""
+# 옛 법령명 → 현재 법령명. config/targets.json 의 lawAliases 에 적으면 여기에 더해진다.
+ALIASES = {
+    "지방자치분권 및 지역균형발전에 관한 특별법": "지방자치분권 및 균형성장에 관한 특별법",  # 2026년 제명 변경
+}
+
+
+def fetch_law(name):
+    """법령 하나의 조문 전체를 {조문번호: 본문} 으로 돌려준다. 못 찾으면 None.
+
+    이름이 바뀐 법령은 현재 이름으로 찾되, 결과는 플랫폼이 인용하는 옛 이름 그대로 돌려준다.
+    """
+    law = ALIASES.get(name, name)
     res = call("lawSearch.do", {"target": "law", "query": law, "display": 100}, "법령 검색 " + law)
     total, items = items_of(res, "법령일련번호", "법령 목록") if res else (0, [])
     hit = None
@@ -480,6 +490,7 @@ def main():
         return 1
     with open(CONFIG, encoding="utf-8") as f:
         cfg = json.load(f)
+    ALIASES.update(cfg.get("lawAliases", {}))
     today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date().isoformat()  # 한국 날짜
     issues = cfg.get("issues", {})
     law_keys = cfg.get("laws", [])
@@ -532,13 +543,14 @@ def main():
         log("실패한 호출이 20%를 넘어 저장하지 않습니다.")
         return 1
 
+    renamed = [{"law": a, "to": b} for a, b in sorted(ALIASES.items()) if any(k.startswith(a + "|") for k in law_keys)]
     counts = {"laws": len(texts), "lawsTotal": len(law_keys), "ordin": n_ord, "cases": n_case, "guides": n_guide}
     data = {
         "schema": "jeju-policy-autocheck",
         "checkedAt": today,
         "source": "법제처 Open API (GitHub Actions)",
         "mode": "api",
-        "lawCheck": {"total": len(law_keys), "ok": len(texts), "issues": missing, "changed": changed},
+        "lawCheck": {"total": len(law_keys), "ok": len(texts), "issues": missing, "changed": changed, "renamed": renamed},
         "records": records,
         "lawTexts": texts,
         "guides": guides,
@@ -549,7 +561,7 @@ def main():
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
     with open(META, "w", encoding="utf-8") as f:
-        json.dump({"checkedAt": today, "counts": counts, "changed": changed, "missing": missing,
+        json.dump({"checkedAt": today, "counts": counts, "changed": changed, "missing": missing, "renamed": renamed,
                    "failedCalls": len(errors)}, f, ensure_ascii=False, indent=1)
     with open(STATE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=0, sort_keys=True)
