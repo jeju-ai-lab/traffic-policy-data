@@ -1,0 +1,49 @@
+# 법제처 Open API가 GitHub Actions에서 호출되는지 확인하는 1회용 테스트
+# 위치: 저장소의 .github/workflows/test-law-api.yml
+# 준비: 저장소 Settings > Secrets and variables > Actions 에 LAW_OC 등록 (법제처 OC 값)
+# 실행: Actions 탭 > "법제처 API 호출 테스트" > Run workflow
+
+name: 법제처 API 호출 테스트
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 종류별로 한 건씩 호출
+        env:
+          LAW_OC: ${{ secrets.LAW_OC }}
+        run: |
+          if [ -z "$LAW_OC" ]; then echo "LAW_OC 시크릿이 없습니다"; exit 1; fi
+          fail=0
+          check () {
+            # $1=이름  $2=target  $3=검색어
+            # 주소에 OC가 들어가므로 주소와 응답 본문은 로그에 출력하지 않는다
+            code=$(curl -sS -G -o body.txt -w '%{http_code}' --max-time 30 \
+              "https://www.law.go.kr/DRF/lawSearch.do" \
+              --data-urlencode "OC=${LAW_OC}" \
+              --data-urlencode "target=$2" \
+              --data-urlencode "type=JSON" \
+              --data-urlencode "display=1" \
+              --data-urlencode "query=$3") || code="연결실패"
+            size=$(wc -c < body.txt 2>/dev/null || echo 0)
+            if [ "$code" = "200" ] && grep -q '"totalCnt"' body.txt; then
+              cnt=$(grep -o '"totalCnt"[^,}]*' body.txt | head -1 | tr -dc '0-9')
+              echo "성공  $1  (검색 결과 ${cnt}건)"
+            else
+              echo "실패  $1  (HTTP ${code}, 응답 ${size}바이트)"
+              fail=1
+            fi
+            rm -f body.txt
+          }
+          check "법령"       law    "도로교통법"
+          check "자치법규"   ordin  "개인형 이동장치"
+          check "행정규칙"   admrul "주차장"
+          check "판례"       prec   "주차위반"
+          check "법령해석례" expc   "개인형 이동장치"
+          exit $fail
