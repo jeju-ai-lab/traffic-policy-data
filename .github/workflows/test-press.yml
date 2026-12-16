@@ -1,0 +1,109 @@
+# 보도자료 출처 두 곳(지방정부 공공문서 API, 국토교통부 RSS)을 확인하는 1회용 테스트
+# 위치: .github/workflows/test-press.yml
+# 준비: 저장소 Secrets 에 DATA_GO_KR_KEY (공공데이터포털 일반 인증키 Decoding)
+# 실행: Actions 탭 > "보도자료 출처 테스트" > Run workflow
+
+name: 보도자료 출처 테스트
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 확인
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.parse, urllib.request
+          from collections import Counter
+
+          KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
+          BASE = "https://apis.data.go.kr/B551982/lpd/doc_info"
+
+          def call(**params):
+              """주소에 인증키가 들어가므로 주소는 출력하지 않는다."""
+              q = {"serviceKey": KEY, "type": "JSON", "pageNo": 1, "numOfRows": 10}
+              q.update(params)
+              try:
+                  with urllib.request.urlopen(BASE + "?" + urllib.parse.urlencode(q), timeout=40) as r:
+                      text = r.read().decode("utf-8", "replace")
+              except Exception as e:
+                  return None, "연결 실패(%s)" % type(e).__name__
+              if not text.lstrip().startswith("{"):
+                  msg = re.sub(r"<[^>]+>", " ", text)
+                  return None, "JSON 아님: " + re.sub(r"\s+", " ", msg)[:160]
+              d = json.loads(text)
+              body = d.get("body") or {}
+              items = (body.get("items") or {})
+              items = items.get("item") if isinstance(items, dict) else items
+              if isinstance(items, dict):
+                  items = [items]
+              return {"total": int(body.get("totalCount") or 0), "items": items or [],
+                      "code": (d.get("header") or {}).get("resultCode")}, ""
+
+          print("=== 1. 지방정부 공공문서 API ===")
+          if not KEY:
+              print("DATA_GO_KR_KEY 시크릿이 없습니다.")
+          else:
+              r, err = call(numOfRows=1)
+              if r is None:
+                  print("호출 실패:", err)
+              else:
+                  print("전체 문서 수:", r["total"], "(결과코드 %s)" % r["code"])
+                  if r["items"]:
+                      print("항목 필드:", list(r["items"][0]))
+
+                  print("\n[시·도별 건수] 코드로 조회")
+                  for name, cd in [("제주특별자치도", "5000000000"), ("제주시", "5011000000"), ("서귀포시", "5013000000"),
+                                   ("서울특별시", "1100000000"), ("부산광역시", "2600000000"), ("경기도", "4100000000"),
+                                   ("강원특별자치도", "5100000000"), ("금천구(샘플)", "1154500000")]:
+                      x, e = call(stdgCd=cd, numOfRows=1)
+                      print("  %-12s %s" % (name, x["total"] if x else e))
+
+                  print("\n[최근 1,000건에 들어 있는 지자체·문서 종류·기간]")
+                  areas, kinds, dates = Counter(), Counter(), []
+                  for page in range(1, 11):
+                      x, e = call(pageNo=page, numOfRows=100)
+                      if not x or not x["items"]:
+                          break
+                      for it in x["items"]:
+                          areas[it.get("lclgvNm", "")] += 1
+                          kinds[it.get("docSe", "")] += 1
+                          if it.get("pstgDt"):
+                              dates.append(str(it["pstgDt"])[:8])
+                  print("  지자체 %d곳:" % len(areas), ", ".join("%s %d" % kv for kv in areas.most_common(40)))
+                  print("  문서 종류:", dict(kinds))
+                  if dates:
+                      print("  게시일 범위: %s ~ %s" % (min(dates), max(dates)))
+
+                  print("\n[제목 검색] docTtl")
+                  for kw in ["택시", "버스", "주차", "교통", "개인형 이동장치", "자전거"]:
+                      x, e = call(docTtl=kw, numOfRows=3)
+                      if not x:
+                          print("  '%s': %s" % (kw, e))
+                          continue
+                      print("  '%s': %d건" % (kw, x["total"]))
+                      for it in x["items"][:3]:
+                          print("     - [%s] %s (%s)" % (it.get("lclgvNm"), it.get("docTtl"), str(it.get("pstgDt"))[:8]))
+
+          print("\n=== 2. 국토교통부 보도자료 RSS ===")
+          try:
+              req = urllib.request.Request("http://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS",
+                                           headers={"User-Agent": "Mozilla/5.0 (traffic-policy-data collector)"})
+              with urllib.request.urlopen(req, timeout=40) as r:
+                  xml = r.read().decode("utf-8", "replace")
+              titles = re.findall(r"<item>.*?<title>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</title>", xml, re.S)
+              days = re.findall(r"<dc:date>(\d{4}-\d{2}-\d{2})", xml)
+              print("받은 글 수:", len(titles), "/ 기간:", (min(days) + " ~ " + max(days)) if days else "알 수 없음")
+              for t in titles[:5]:
+                  print("   -", t)
+          except Exception as e:
+              print("RSS 호출 실패:", type(e).__name__, str(e)[:120])
+          PY
