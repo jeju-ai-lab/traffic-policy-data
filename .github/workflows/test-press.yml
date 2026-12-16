@@ -14,96 +14,106 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: 확인
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, urllib.parse, urllib.request
+          import http.cookiejar, json, os, re, time, urllib.parse, urllib.request
           from collections import Counter
 
           KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
           BASE = "https://apis.data.go.kr/B551982/lpd/doc_info"
 
           def call(**params):
-              """주소에 인증키가 들어가므로 주소는 출력하지 않는다."""
+              """주소에 인증키가 들어가므로 주소는 출력하지 않는다. 끊기면 3번까지 다시 시도."""
               q = {"serviceKey": KEY, "type": "JSON", "pageNo": 1, "numOfRows": 10}
               q.update(params)
+              err = ""
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(BASE + "?" + urllib.parse.urlencode(q), timeout=60) as r:
+                          text = r.read().decode("utf-8", "replace")
+                      if not text.lstrip().startswith("{"):
+                          err = "JSON 아님: " + re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text))[:120]
+                      else:
+                          d = json.loads(text)
+                          body = d.get("body") or {}
+                          items = body.get("items") or {}
+                          items = items.get("item") if isinstance(items, dict) else items
+                          if isinstance(items, dict):
+                              items = [items]
+                          return {"total": int(body.get("totalCount") or 0), "items": items or []}, ""
+                  except Exception as e:
+                      err = "연결 실패(%s)" % type(e).__name__
+                  time.sleep(2 + 2 * attempt)
+              return None, err
+
+          print("=== 1. 지방정부 공공문서 API: 전체 훑어보기 ===")
+          areas, months, first, last, fails, page = Counter(), Counter(), {}, {}, 0, 1
+          total = 0
+          while page <= 100:
+              x, e = call(pageNo=page, numOfRows=100)
+              if x is None:
+                  fails += 1
+                  print("  %d쪽 실패: %s" % (page, e))
+                  if fails >= 5:
+                      break
+                  page += 1
+                  continue
+              total = x["total"]
+              if not x["items"]:
+                  break
+              for it in x["items"]:
+                  a = it.get("lclgvNm", "")
+                  d = str(it.get("pstgDt") or "")[:8]
+                  areas[a] += 1
+                  if d:
+                      months[d[:4]] += 1
+                      first[a] = min(first.get(a, d), d)
+                      last[a] = max(last.get(a, d), d)
+              if page * 100 >= total:
+                  break
+              page += 1
+              time.sleep(0.3)
+          print("전체 %d건 중 %d건 확인, 지자체 %d곳, 실패한 쪽 %d" % (total, sum(areas.values()), len(areas), fails))
+          for a, n in areas.most_common():
+              print("  %-22s %5d건  %s ~ %s" % (a, n, first.get(a, ""), last.get(a, "")))
+          print("연도별:", dict(sorted(months.items())))
+
+          print("\n[제목 검색] 교통 분야")
+          for kw in ["주차", "교통", "렌터카", "전기차", "공항", "트램"]:
+              x, e = call(docTtl=kw, numOfRows=1)
+              print("  '%s': %s" % (kw, ("%d건" % x["total"]) if x else e))
+              time.sleep(0.5)
+
+          print("\n=== 2. 국토교통부 보도자료 RSS: 접속 방식별 ===")
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+          for url in ["https://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS",
+                      "http://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS",
+                      "https://molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS"]:
               try:
-                  with urllib.request.urlopen(BASE + "?" + urllib.parse.urlencode(q), timeout=40) as r:
-                      text = r.read().decode("utf-8", "replace")
+                  op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                  req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/rss+xml,application/xml,text/xml,*/*", "Accept-Language": "ko-KR,ko;q=0.9"})
+                  with op.open(req, timeout=40) as r:
+                      xml = r.read().decode("utf-8", "replace")
+                  n = len(re.findall(r"<item>", xml))
+                  days = re.findall(r"<dc:date>(\d{4}-\d{2}-\d{2})", xml)
+                  print("  성공 %s → 글 %d건, %s" % (url.split("?")[0], n, (min(days) + " ~ " + max(days)) if days else "날짜 없음"))
+                  if n:
+                      break
               except Exception as e:
-                  return None, "연결 실패(%s)" % type(e).__name__
-              if not text.lstrip().startswith("{"):
-                  msg = re.sub(r"<[^>]+>", " ", text)
-                  return None, "JSON 아님: " + re.sub(r"\s+", " ", msg)[:160]
-              d = json.loads(text)
-              body = d.get("body") or {}
-              items = (body.get("items") or {})
-              items = items.get("item") if isinstance(items, dict) else items
-              if isinstance(items, dict):
-                  items = [items]
-              return {"total": int(body.get("totalCount") or 0), "items": items or [],
-                      "code": (d.get("header") or {}).get("resultCode")}, ""
+                  print("  실패 %s → %s %s" % (url.split("?")[0], type(e).__name__, str(e)[:70]))
 
-          print("=== 1. 지방정부 공공문서 API ===")
-          if not KEY:
-              print("DATA_GO_KR_KEY 시크릿이 없습니다.")
-          else:
-              r, err = call(numOfRows=1)
-              if r is None:
-                  print("호출 실패:", err)
-              else:
-                  print("전체 문서 수:", r["total"], "(결과코드 %s)" % r["code"])
-                  if r["items"]:
-                      print("항목 필드:", list(r["items"][0]))
-
-                  print("\n[시·도별 건수] 코드로 조회")
-                  for name, cd in [("제주특별자치도", "5000000000"), ("제주시", "5011000000"), ("서귀포시", "5013000000"),
-                                   ("서울특별시", "1100000000"), ("부산광역시", "2600000000"), ("경기도", "4100000000"),
-                                   ("강원특별자치도", "5100000000"), ("금천구(샘플)", "1154500000")]:
-                      x, e = call(stdgCd=cd, numOfRows=1)
-                      print("  %-12s %s" % (name, x["total"] if x else e))
-
-                  print("\n[최근 1,000건에 들어 있는 지자체·문서 종류·기간]")
-                  areas, kinds, dates = Counter(), Counter(), []
-                  for page in range(1, 11):
-                      x, e = call(pageNo=page, numOfRows=100)
-                      if not x or not x["items"]:
-                          break
-                      for it in x["items"]:
-                          areas[it.get("lclgvNm", "")] += 1
-                          kinds[it.get("docSe", "")] += 1
-                          if it.get("pstgDt"):
-                              dates.append(str(it["pstgDt"])[:8])
-                  print("  지자체 %d곳:" % len(areas), ", ".join("%s %d" % kv for kv in areas.most_common(40)))
-                  print("  문서 종류:", dict(kinds))
-                  if dates:
-                      print("  게시일 범위: %s ~ %s" % (min(dates), max(dates)))
-
-                  print("\n[제목 검색] docTtl")
-                  for kw in ["택시", "버스", "주차", "교통", "개인형 이동장치", "자전거"]:
-                      x, e = call(docTtl=kw, numOfRows=3)
-                      if not x:
-                          print("  '%s': %s" % (kw, e))
-                          continue
-                      print("  '%s': %d건" % (kw, x["total"]))
-                      for it in x["items"][:3]:
-                          print("     - [%s] %s (%s)" % (it.get("lclgvNm"), it.get("docTtl"), str(it.get("pstgDt"))[:8]))
-
-          print("\n=== 2. 국토교통부 보도자료 RSS ===")
+          print("\n=== 3. 국토교통부 보도자료 목록 화면 ===")
           try:
-              req = urllib.request.Request("http://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS",
-                                           headers={"User-Agent": "Mozilla/5.0 (traffic-policy-data collector)"})
-              with urllib.request.urlopen(req, timeout=40) as r:
-                  xml = r.read().decode("utf-8", "replace")
-              titles = re.findall(r"<item>.*?<title>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</title>", xml, re.S)
-              days = re.findall(r"<dc:date>(\d{4}-\d{2}-\d{2})", xml)
-              print("받은 글 수:", len(titles), "/ 기간:", (min(days) + " ~ " + max(days)) if days else "알 수 없음")
-              for t in titles[:5]:
-                  print("   -", t)
+              op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              req = urllib.request.Request("https://www.molit.go.kr/USR/NEWS/m_71/lst.jsp", headers={"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9"})
+              with op.open(req, timeout=40) as r:
+                  html = r.read().decode("utf-8", "replace")
+              print("  성공, %d바이트, 상세 링크 %d개" % (len(html), len(re.findall(r"dtl\.jsp\?[^\"']*id=\d+", html))))
           except Exception as e:
-              print("RSS 호출 실패:", type(e).__name__, str(e)[:120])
+              print("  실패 →", type(e).__name__, str(e)[:70])
           PY
