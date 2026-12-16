@@ -44,6 +44,13 @@ def squash(s):
     return re.sub(r"[\s·ㆍ‧・\-]", "", str(s or ""))
 
 
+def clean_title(t):
+    """&middot; 같은 표기를 글자로 바꾸고, '보도자료(…)' 처럼 감싼 제목은 안쪽만 남긴다."""
+    t = re.sub(r"\s+", " ", html.unescape(html.unescape(str(t or "")))).strip()
+    m = re.match(r"^보도자료\s*(?:제공)?\s*\((.+)\)$", t)
+    return m.group(1).strip() if m else t
+
+
 def kst_today():
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
 
@@ -88,7 +95,7 @@ def fetch_molit(cfg):
         return html.unescape(m.group(1)).strip() if m else ""
 
     for b in items:
-        title = re.sub(r"\s+", " ", tag(b, "title"))
+        title = clean_title(tag(b, "title"))
         link = tag(b, "link")
         date = (re.search(r"(\d{4}-\d{2}-\d{2})", tag(b, "dc:date")) or [None, ""])[1]
         mid = re.search(r"[?&]id=(\d+)", link)
@@ -153,7 +160,7 @@ def fetch_local(cfg, key):
                 break
             for it in items:
                 url = str(it.get("orgnlUrl") or "").strip()
-                title = re.sub(r"\s+", " ", str(it.get("docTtl") or "")).strip()
+                title = clean_title(it.get("docTtl"))
                 if not url or not title or url in seen or str(it.get("delYn") or "N") == "Y":
                     continue
                 hit, kw = issues_for(title, cfg)
@@ -202,7 +209,8 @@ def main():
     # 이전 수집분에 더해 쌓는다(같은 주소는 새 것으로 교체). 쟁점 분류는 현재 검색어 기준으로 다시 매긴다.
     by_url = {}
     for it in old:
-        hit, kw = issues_for(it.get("title", ""), cfg)
+        it["title"] = clean_title(it.get("title"))
+        hit, kw = issues_for(it["title"], cfg)
         if hit and it.get("url"):
             it["issues"], it["kw"] = hit, kw
             by_url[it["url"]] = it
