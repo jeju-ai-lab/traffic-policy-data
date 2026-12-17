@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """보도자료 수집기.
 
-- 제주특별자치도 보도자료, 제주자치경찰단 교통 공지, 국토교통부 보도자료 RSS
+- 제주특별자치도 보도자료, 국토교통부 보도자료 RSS
   (최근 글 일부만 내어 주므로 매일 받아 쌓는다)
 - 공공데이터포털 '지방정부 공공문서 통합정보' API (제목 검색)
 
@@ -78,11 +78,10 @@ def issues_for(title, cfg):
     return hit, first
 
 
-# ---------------------------------------------------------------- RSS (국토교통부·제주도·자치경찰단)
-# 제주도청·자치경찰단 RSS는 누리집 담당 부서의 동의를 받아 연계한다(2026-12-16 확인).
+# ---------------------------------------------------------------- RSS (제주도·국토교통부)
+# 제주도청 보도자료 RSS는 누리집 담당 부서의 동의를 받아 연계한다(2026-12-16 확인).
 FEEDS = [
     {"src": "제주특별자치도", "area": "제주특별자치도", "url": "https://www.jeju.go.kr/news/bodo/list.htm?act=rss"},
-    {"src": "제주자치경찰단", "area": "제주자치경찰단", "url": "https://www.jjpolice.go.kr/jjpolice/notice/traffic.htm?act=rss"},
     {"src": "국토교통부", "area": "국토교통부", "url": "https://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS"},
 ]
 
@@ -272,7 +271,7 @@ def main():
     data = {
         "schema": "jeju-policy-press",
         "updatedAt": today.isoformat(),
-        "source": "제주특별자치도·제주자치경찰단·국토교통부 RSS · 공공데이터포털 지방정부 공공문서 통합정보",
+        "source": "제주특별자치도·국토교통부 보도자료 RSS · 공공데이터포털 지방정부 공공문서 통합정보",
         "counts": {"total": len(items), "jeju": sum(1 for i in items if i["src"].startswith("제주")),
                    "molit": sum(1 for i in items if i["src"] == "국토교통부"),
                    "local": sum(1 for i in items if i["src"] == "지자체"),
