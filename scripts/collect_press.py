@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """보도자료 수집기.
 
-- 국토교통부 보도자료 RSS (최근 10건 안팎만 내어 주므로 매일 받아 쌓는다)
+- 제주특별자치도 보도자료, 제주자치경찰단 교통 공지, 국토교통부 보도자료 RSS
+  (최근 글 일부만 내어 주므로 매일 받아 쌓는다)
 - 공공데이터포털 '지방정부 공공문서 통합정보' API (제목 검색)
 
 config/press.json 의 쟁점별 검색어가 제목에 들어 있는 것만 docs/data/press.json 에 쌓는다.
@@ -10,6 +11,7 @@ config/press.json 의 쟁점별 검색어가 제목에 들어 있는 것만 docs
 공공데이터포털 인증키는 환경변수 DATA_GO_KR_KEY 로만 받는다(주소는 출력하지 않음).
 """
 import datetime
+import email.utils
 import html
 import http.cookiejar
 import json
@@ -24,7 +26,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG = os.path.join(ROOT, "config", "press.json")
 OUT = os.path.join(ROOT, "docs", "data", "press.json")
 
-RSS = "https://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS"
 API = "https://apis.data.go.kr/B551982/lpd/doc_info"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 KEEP_DAYS = 730        # 2년 지난 보도자료는 목록에서 뺀다
@@ -77,36 +78,72 @@ def issues_for(title, cfg):
     return hit, first
 
 
-# ---------------------------------------------------------------- 국토교통부 RSS
-def fetch_molit(cfg):
+# ---------------------------------------------------------------- RSS (국토교통부·제주도·자치경찰단)
+# 제주도청·자치경찰단 RSS는 누리집 담당 부서의 동의를 받아 연계한다(2026-12-16 확인).
+FEEDS = [
+    {"src": "제주특별자치도", "area": "제주특별자치도", "url": "https://www.jeju.go.kr/news/bodo/list.htm?act=rss"},
+    {"src": "제주자치경찰단", "area": "제주자치경찰단", "url": "https://www.jjpolice.go.kr/jjpolice/notice/traffic.htm?act=rss"},
+    {"src": "국토교통부", "area": "국토교통부", "url": "https://www.molit.go.kr/dev/board/board_rss.jsp?rss_id=NEWS"},
+]
+
+
+def rss_date(block):
+    """dc:date, pubDate 등에서 날짜(YYYY-MM-DD)를 꺼낸다."""
+    for name in ("dc:date", "pubDate", "date", "updated", "published"):
+        m = re.search(r"<%s[^>]*>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</%s>" % (name, name), block, re.S)
+        if not m:
+            continue
+        v = m.group(1).strip()
+        n = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", v)
+        if n:
+            return "%s-%02d-%02d" % (n.group(1), int(n.group(2)), int(n.group(3)))
+        try:
+            d = email.utils.parsedate_to_datetime(v)
+            if d.tzinfo:
+                d = d.astimezone(datetime.timezone(datetime.timedelta(hours=9)))
+            return d.date().isoformat()
+        except Exception:
+            pass
+    return ""
+
+
+def fetch_feed(feed, cfg):
+    """RSS 하나를 받아 (쟁점에 해당하는 글 목록, 받은 글 수)를 돌려준다."""
     out = []
     try:
         op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-        req = urllib.request.Request(RSS, headers={"User-Agent": UA, "Accept": "*/*", "Accept-Language": "ko-KR,ko;q=0.9"})
+        req = urllib.request.Request(feed["url"], headers={"User-Agent": UA, "Accept": "*/*", "Accept-Language": "ko-KR,ko;q=0.9"})
         with op.open(req, timeout=40) as r:
-            xml = r.read().decode("utf-8", "replace")
+            raw = r.read()
     except Exception as e:
-        errors.append("국토교통부 RSS: %s" % type(e).__name__)
+        errors.append("%s RSS: %s %s" % (feed["src"], type(e).__name__, str(e)[:60]))
         return out, 0
-    items = re.findall(r"<item>(.*?)</item>", xml, re.S)
+    enc = re.search(rb"encoding=[\"']([\w-]+)", raw[:200])
+    xml = raw.decode(enc.group(1).decode() if enc else "utf-8", "replace")
+    items = re.findall(r"<item[ >].*?</item>", xml, re.S)
+    if not items:
+        log("  %s: 글이 없습니다(응답 %d바이트, 시작 부분: %s)" % (feed["src"], len(raw), re.sub(r"\s+", " ", xml[:80])))
 
     def tag(block, name):
-        m = re.search(r"<%s>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</%s>" % (name, name), block, re.S)
+        m = re.search(r"<%s[^>]*>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</%s>" % (name, name), block, re.S)
         return html.unescape(m.group(1)).strip() if m else ""
 
+    host = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(feed["url"]))
     for b in items:
         title = clean_title(tag(b, "title"))
-        link = tag(b, "link")
-        date = (re.search(r"(\d{4}-\d{2}-\d{2})", tag(b, "dc:date")) or [None, ""])[1]
-        mid = re.search(r"[?&]id=(\d+)", link)
-        if not title or not mid:
+        link = tag(b, "link").strip()
+        if link.startswith("/"):
+            link = host + link
+        if feed["src"] == "국토교통부":
+            mid = re.search(r"[?&]id=(\d+)", link)
+            link = "https://www.molit.go.kr/USR/NEWS/m_71/dtl.jsp?id=" + mid.group(1) if mid else ""
+        if not title or not link.startswith("http"):
             continue
         hit, kw = issues_for(title, cfg)
         if not hit:
             continue
-        out.append({"src": "국토교통부", "area": "국토교통부", "dept": "", "title": title,
-                    "url": "https://www.molit.go.kr/USR/NEWS/m_71/dtl.jsp?id=" + mid.group(1),
-                    "date": date, "issues": hit, "kw": kw})
+        out.append({"src": feed["src"], "area": feed["area"], "dept": tag(b, "author") or tag(b, "dc:creator"),
+                    "title": title, "url": link, "date": rss_date(b), "issues": hit, "kw": kw})
     return out, len(items)
 
 
@@ -190,9 +227,12 @@ def main():
     except (OSError, ValueError):
         old = []
 
-    log("1/2 국토교통부 보도자료 RSS")
-    molit, n_feed = fetch_molit(cfg)
-    log("  받은 글 %d건 중 교통 쟁점 해당 %d건" % (n_feed, len(molit)))
+    log("1/2 보도자료 RSS")
+    molit = []
+    for feed in FEEDS:
+        got, n_feed = fetch_feed(feed, cfg)
+        molit += got
+        log("  %s: 받은 글 %d건 중 교통 쟁점 해당 %d건" % (feed["src"], n_feed, len(got)))
 
     key = os.environ.get("DATA_GO_KR_KEY", "").strip()
     local = []
@@ -232,8 +272,9 @@ def main():
     data = {
         "schema": "jeju-policy-press",
         "updatedAt": today.isoformat(),
-        "source": "국토교통부 보도자료 RSS · 공공데이터포털 지방정부 공공문서 통합정보",
-        "counts": {"total": len(items), "molit": sum(1 for i in items if i["src"] == "국토교통부"),
+        "source": "제주특별자치도·제주자치경찰단·국토교통부 RSS · 공공데이터포털 지방정부 공공문서 통합정보",
+        "counts": {"total": len(items), "jeju": sum(1 for i in items if i["src"].startswith("제주")),
+                   "molit": sum(1 for i in items if i["src"] == "국토교통부"),
                    "local": sum(1 for i in items if i["src"] == "지자체"),
                    "areas": len(set(i["area"] for i in items if i["src"] == "지자체")), "perIssue": per_issue},
         "items": items,
@@ -241,8 +282,9 @@ def main():
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-    log("저장 완료: 모두 %d건 (이번에 새로 %d건, 국토교통부 %d · 지자체 %d, 지자체 %d곳)" % (
-        len(items), sum(1 for i in items if i["url"] not in known), data["counts"]["molit"], data["counts"]["local"], data["counts"]["areas"]))
+    log("저장 완료: 모두 %d건 (이번에 새로 %d건 / 제주 %d · 국토교통부 %d · 타 지자체 %d건, %d곳)" % (
+        len(items), sum(1 for i in items if i["url"] not in known), data["counts"]["jeju"], data["counts"]["molit"],
+        data["counts"]["local"], data["counts"]["areas"]))
     return 0
 
 
